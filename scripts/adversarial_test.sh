@@ -316,7 +316,7 @@ AWS_ACCESS_KEY_ID=TESTACCESSKEY AWS_SECRET_ACCESS_KEY=TESTSECRETKEY AWS_REGION=a
 test -f "$STORE/.multipart_verified"
 echo "  S3 Multipart parts verified: $(cat "$STORE/.multipart_verified")"
 
-HTTP_CODE=$(curl -s -o /dev/null -w "\%{http_code}" "$BASE_URL/private-bucket/runs/priv.fw.json")
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/private-bucket/runs/priv.fw.json")
 echo "  Unsigned GET status: $HTTP_CODE (expected 403)"
 test "$HTTP_CODE" = "403"
 
