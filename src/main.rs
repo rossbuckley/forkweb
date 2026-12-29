@@ -289,6 +289,99 @@ async fn cmd_wrap(
     std::process::exit(status.code().unwrap_or(1));
 }
 
+#[cfg(target_os = "macos")]
+fn mount_local_nfs(port: u16, mount: &Path) -> Result<()> {
+    let opts = format!(
+        "locallocks,vers=3,tcp,rsize=65536,wsize=65536,readahead=0,actimeo=120,port={},mountport={}",
+        port, port
+    );
+    let status = Command::new("mount_nfs")
+        .args(["-o", &opts, "127.0.0.1:/"])
+        .arg(mount)
+        .status()?;
+    if !status.success() {
+        bail!("mount_nfs failed");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn unmount_local_nfs(mount: &Path) {
+    unmount_local_nfs(mount);
+}
+
+#[cfg(target_os = "linux")]
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim() == "0")
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn mount_local_nfs(port: u16, mount: &Path) -> Result<()> {
+    let opts = format!(
+        "nolock,vers=3,tcp,rsize=65536,wsize=65536,actimeo=120,port={},mountport={}",
+        port, port
+    );
+    let status = if is_root() {
+        Command::new("mount")
+            .args(["-t", "nfs", "-o", &opts, "127.0.0.1:/"])
+            .arg(mount)
+            .status()?
+    } else {
+        Command::new("sudo")
+            .args(["mount", "-t", "nfs", "-o", &opts, "127.0.0.1:/"])
+            .arg(mount)
+            .status()?
+    };
+    if !status.success() {
+        bail!("Linux NFS mount failed (ensure nfs-common is installed)");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn unmount_local_nfs(mount: &Path) {
+    let run_umount = |flag: Option<&str>| -> bool {
+        let mut cmd = if is_root() {
+            Command::new("umount")
+        } else {
+            let mut c = Command::new("sudo");
+            c.arg("umount");
+            c
+        };
+        if let Some(f) = flag {
+            cmd.arg(f);
+        }
+        cmd.arg(mount)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    for attempt in 0..5 {
+        if run_umount(None) {
+            break;
+        }
+        if attempt == 4 {
+            let _ = run_umount(Some("-l"));
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn mount_local_nfs(_port: u16, _mount: &Path) -> Result<()> {
+    bail!("forkweb open is only supported on macOS and Linux");
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn unmount_local_nfs(_mount: &Path) {}
+
 async fn cmd_open(url: &str, mount: &Path, exec: Option<&str>) -> Result<()> {
     let client = Client::builder().build()?;
     let reader = ObjectReader::new(client);
@@ -331,17 +424,7 @@ async fn cmd_open(url: &str, mount: &Path, exec: Option<&str>) -> Result<()> {
         let _ = listener.handle_forever().await;
     });
 
-    let opts = format!(
-        "locallocks,vers=3,tcp,rsize=65536,wsize=65536,readahead=0,actimeo=120,port={},mountport={}",
-        port, port
-    );
-    let m_status = Command::new("mount_nfs")
-        .args(["-o", &opts, "127.0.0.1:/"])
-        .arg(mount)
-        .status()?;
-    if !m_status.success() {
-        bail!("mount_nfs failed");
-    }
+    mount_local_nfs(port, mount)?;
 
     eprintln!(
         "[ForkWeb] Mounted {} files ({:.1} MB, chain depth {}, {} inherited delta pages, root {}...) at {}",

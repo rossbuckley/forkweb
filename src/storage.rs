@@ -1,15 +1,27 @@
 use anyhow::{anyhow, bail, Context, Result};
 use hmac::{Hmac, Mac};
-use reqwest::{Client, RequestBuilder};
+use reqwest::{Body, Client, Method, RequestBuilder};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
+
+const DEFAULT_MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
+const MIN_TEST_PART_SIZE: usize = 64 * 1024;
+
+fn multipart_part_size() -> usize {
+    std::env::var("FORKWEB_PART_SIZE_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.max(MIN_TEST_PART_SIZE))
+        .unwrap_or(DEFAULT_MULTIPART_PART_SIZE)
+}
 
 #[derive(Debug, Clone)]
 pub struct S3Auth {
@@ -87,28 +99,7 @@ impl ObjectReader {
                 "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set to read s3:// URLs",
             )?;
             let http_url = s3_object_url(auth.endpoint.as_deref(), bucket, &auth.region, key);
-            let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            let sig = sign_s3_request(
-                "GET",
-                &http_url,
-                b"",
-                &auth.region,
-                &auth.access_key,
-                &auth.secret_key,
-                auth.session_token.as_deref(),
-                now_secs,
-            )?;
-
-            let mut rb = self
-                .client
-                .get(&http_url)
-                .header("x-amz-date", sig.amz_date)
-                .header("x-amz-content-sha256", sig.payload_hash)
-                .header("Authorization", sig.authorization);
-            if let Some(tok) = &auth.session_token {
-                rb = rb.header("x-amz-security-token", tok);
-            }
-            rb
+            signed_s3_builder(&self.client, Method::GET, &http_url, b"", auth)?
         } else {
             self.client.get(url)
         };
@@ -265,28 +256,9 @@ impl StorageTarget {
             } => {
                 let key = s3_key(prefix, filename);
                 let url_str = s3_object_url(auth.endpoint.as_deref(), bucket, &auth.region, &key);
-                let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-                let sig = sign_s3_request(
-                    "PUT",
-                    &url_str,
-                    &data,
-                    &auth.region,
-                    &auth.access_key,
-                    &auth.secret_key,
-                    auth.session_token.as_deref(),
-                    now_secs,
-                )?;
-
-                let mut req = client
-                    .put(&url_str)
+                signed_s3_builder(client, Method::PUT, &url_str, &data, auth)?
                     .header("Content-Type", content_type)
-                    .header("x-amz-date", sig.amz_date)
-                    .header("x-amz-content-sha256", sig.payload_hash)
-                    .header("Authorization", sig.authorization);
-                if let Some(tok) = &auth.session_token {
-                    req = req.header("x-amz-security-token", tok);
-                }
-                req.body(data)
+                    .body(data)
                     .send()
                     .await
                     .with_context(|| format!("S3 PUT failed for {}", url_str))?
@@ -304,17 +276,202 @@ impl StorageTarget {
         src_path: &Path,
         content_type: &str,
     ) -> Result<()> {
-        if let Self::Local { dir, .. } = self {
-            fs::create_dir_all(dir)?;
-            let dst = dir.join(filename);
-            if dst != src_path {
-                fs::copy(src_path, &dst)?;
+        match self {
+            Self::Local { dir, .. } => {
+                fs::create_dir_all(dir)?;
+                let dst = dir.join(filename);
+                if dst != src_path {
+                    fs::copy(src_path, &dst)?;
+                }
+                Ok(())
             }
-            return Ok(());
+            Self::HttpPut { put_base, .. } => {
+                let url = format!("{}/{}", put_base, filename);
+                let file = tokio::fs::File::open(src_path).await?;
+                let len = file.metadata().await?.len();
+                client
+                    .put(&url)
+                    .header("Content-Type", content_type)
+                    .header("Content-Length", len)
+                    .body(Body::from(file))
+                    .send()
+                    .await
+                    .with_context(|| format!("HTTP PUT failed for {}", url))?
+                    .error_for_status()
+                    .with_context(|| format!("HTTP PUT rejected for {}", url))?;
+                Ok(())
+            }
+            Self::S3 {
+                bucket,
+                prefix,
+                auth,
+                ..
+            } => {
+                let part_size = multipart_part_size();
+                let file_len = fs::metadata(src_path)?.len();
+                if file_len <= part_size as u64 {
+                    let data = fs::read(src_path)?;
+                    return self.put_bytes(client, filename, data, content_type).await;
+                }
+                let key = s3_key(prefix, filename);
+                let url_str = s3_object_url(auth.endpoint.as_deref(), bucket, &auth.region, &key);
+                s3_multipart_upload(client, &url_str, src_path, content_type, auth, part_size).await
+            }
         }
-        let data = fs::read(src_path)?;
-        self.put_bytes(client, filename, data, content_type).await
     }
+}
+
+fn signed_s3_builder(
+    client: &Client,
+    method: Method,
+    url_str: &str,
+    body: &[u8],
+    auth: &S3Auth,
+) -> Result<RequestBuilder> {
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let sig = sign_s3_request(
+        method.as_str(),
+        url_str,
+        body,
+        &auth.region,
+        &auth.access_key,
+        &auth.secret_key,
+        auth.session_token.as_deref(),
+        now_secs,
+    )?;
+    let mut req = client
+        .request(method, url_str)
+        .header("x-amz-date", sig.amz_date)
+        .header("x-amz-content-sha256", sig.payload_hash)
+        .header("Authorization", sig.authorization);
+    if let Some(tok) = &auth.session_token {
+        req = req.header("x-amz-security-token", tok);
+    }
+    Ok(req)
+}
+
+fn read_chunk(file: &mut File, max_len: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; max_len];
+    let mut filled = 0;
+    while filled < max_len {
+        let n = file.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim().to_string())
+}
+
+fn build_complete_multipart_xml(parts: &[(u32, String)]) -> String {
+    let mut xml = String::from("<CompleteMultipartUpload>");
+    for (num, etag) in parts {
+        xml.push_str(&format!(
+            "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+            num, etag
+        ));
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+    xml
+}
+
+async fn s3_multipart_upload(
+    client: &Client,
+    base_url: &str,
+    src_path: &Path,
+    content_type: &str,
+    auth: &S3Auth,
+    part_size: usize,
+) -> Result<()> {
+    let init_url = format!("{}?uploads=", base_url);
+    let init_resp = signed_s3_builder(client, Method::POST, &init_url, b"", auth)?
+        .header("Content-Type", content_type)
+        .send()
+        .await
+        .with_context(|| format!("S3 CreateMultipartUpload failed for {}", base_url))?
+        .error_for_status()
+        .with_context(|| format!("S3 CreateMultipartUpload rejected for {}", base_url))?
+        .text()
+        .await?;
+
+    let upload_id = extract_xml_tag(&init_resp, "UploadId")
+        .ok_or_else(|| anyhow!("missing <UploadId> in CreateMultipartUpload response"))?;
+    let enc_uid = aws_uri_encode_component(&upload_id);
+
+    let upload_result: Result<Vec<(u32, String)>> = async {
+        let mut file = File::open(src_path)?;
+        let mut part_num: u32 = 1;
+        let mut completed_parts = Vec::new();
+
+        loop {
+            let chunk = read_chunk(&mut file, part_size)?;
+            if chunk.is_empty() {
+                break;
+            }
+            let part_url = format!("{}?partNumber={}&uploadId={}", base_url, part_num, enc_uid);
+            let resp = signed_s3_builder(client, Method::PUT, &part_url, &chunk, auth)?
+                .body(chunk)
+                .send()
+                .await
+                .with_context(|| format!("S3 UploadPart {} failed for {}", part_num, base_url))?
+                .error_for_status()
+                .with_context(|| format!("S3 UploadPart {} rejected for {}", part_num, base_url))?;
+
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| anyhow!("missing ETag on UploadPart {}", part_num))?
+                .trim()
+                .to_string();
+            completed_parts.push((part_num, etag));
+            part_num += 1;
+        }
+        Ok(completed_parts)
+    }
+    .await;
+
+    let completed_parts = match upload_result {
+        Ok(parts) => parts,
+        Err(err) => {
+            let abort_url = format!("{}?uploadId={}", base_url, enc_uid);
+            if let Ok(req) = signed_s3_builder(client, Method::DELETE, &abort_url, b"", auth) {
+                let _ = req.send().await;
+            }
+            return Err(err);
+        }
+    };
+
+    let complete_url = format!("{}?uploadId={}", base_url, enc_uid);
+    let complete_body = build_complete_multipart_xml(&completed_parts).into_bytes();
+    let complete_resp =
+        signed_s3_builder(client, Method::POST, &complete_url, &complete_body, auth)?
+            .header("Content-Type", "application/xml")
+            .body(complete_body)
+            .send()
+            .await
+            .with_context(|| format!("S3 CompleteMultipartUpload failed for {}", base_url))?
+            .error_for_status()
+            .with_context(|| format!("S3 CompleteMultipartUpload rejected for {}", base_url))?
+            .text()
+            .await?;
+
+    if complete_resp.contains("<Error>") {
+        bail!(
+            "S3 CompleteMultipartUpload returned XML error: {}",
+            complete_resp
+        );
+    }
+    Ok(())
 }
 
 fn s3_key(prefix: &str, filename: &str) -> String {
@@ -345,7 +502,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-fn aws_uri_encode(path: &str) -> String {
+fn aws_uri_encode_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for b in path.bytes() {
         match b {
@@ -356,6 +513,32 @@ fn aws_uri_encode(path: &str) -> String {
         }
     }
     out
+}
+
+fn aws_uri_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn canonical_query_string(parsed: &Url) -> String {
+    let mut pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (aws_uri_encode_component(&k), aws_uri_encode_component(&v)))
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn unix_secs_to_ymd_hms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
@@ -402,7 +585,8 @@ pub fn sign_s3_request(
     let date_stamp = format!("{:04}{:02}{:02}", y, m, d);
     let amz_date = format!("{}T{:02}{:02}{:02}Z", date_stamp, hh, mm, ss);
     let payload_hash = hex::encode(Sha256::digest(body));
-    let canonical_uri = aws_uri_encode(parsed.path());
+    let canonical_uri = aws_uri_encode_path(parsed.path());
+    let canonical_query = canonical_query_string(&parsed);
 
     let (canonical_headers, signed_headers) = match session_token {
         Some(tok) => (
@@ -422,8 +606,8 @@ pub fn sign_s3_request(
     };
 
     let canonical_request = format!(
-        "{}\n{}\n\n{}\n{}\n{}",
-        method, canonical_uri, canonical_headers, signed_headers, payload_hash
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        method, canonical_uri, canonical_query, canonical_headers, signed_headers, payload_hash
     );
     let canonical_req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
 
@@ -501,6 +685,32 @@ mod tests {
             "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
         ));
         assert_eq!(sig.authorization.rsplit('=').next().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn canonicalizes_multipart_query_strings_in_lexicographic_order() {
+        let u1 = Url::parse("https://b.s3.us-east-1.amazonaws.com/k?uploads=").unwrap();
+        assert_eq!(canonical_query_string(&u1), "uploads=");
+
+        let u2 =
+            Url::parse("https://b.s3.us-east-1.amazonaws.com/k?uploadId=a%2Fb%2Bc&partNumber=2")
+                .unwrap();
+        assert_eq!(
+            canonical_query_string(&u2),
+            "partNumber=2&uploadId=a%2Fb%2Bc"
+        );
+    }
+
+    #[test]
+    fn extracts_upload_id_and_builds_complete_xml() {
+        let xml = "<InitiateMultipartUploadResult><UploadId>up-123</UploadId></InitiateMultipartUploadResult>";
+        assert_eq!(extract_xml_tag(xml, "UploadId").as_deref(), Some("up-123"));
+        let complete =
+            build_complete_multipart_xml(&[(1, "\"aaa\"".into()), (2, "\"bbb\"".into())]);
+        assert_eq!(
+            complete,
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"aaa\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"bbb\"</ETag></Part></CompleteMultipartUpload>"
+        );
     }
 
     #[test]
