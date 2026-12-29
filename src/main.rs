@@ -305,10 +305,8 @@ fn mount_local_nfs(port: u16, mount: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn unmount_local_nfs(mount: &Path) {
-    unmount_local_nfs(mount);
-}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn unmount_local_nfs(_mount: &Path) {}
 
 #[cfg(target_os = "linux")]
 fn is_root() -> bool {
