@@ -18,9 +18,42 @@ printf 'delete-me-in-fork1\n' > "$REPO/obsolete.txt"
 
 # Start a threaded HTTP/1.1 Range + PUT server with 30ms simulated WAN RTT on GET
 python3 - "$STORE" "$PORT" << 'PY' &
-import http.server, os, sys, time
+import hashlib, hmac, http.server, os, sys, time
 os.chdir(sys.argv[1])
 port = int(sys.argv[2])
+
+
+SECRET_KEY = "TESTSECRETKEY"
+ACCESS_KEY = "TESTACCESSKEY"
+
+def verify_sigv4(handler, method, body):
+    if not handler.path.startswith("/private-bucket/"):
+        return True
+    auth = handler.headers.get("Authorization", "")
+    amz_date = handler.headers.get("x-amz-date", "")
+    payload_hash = handler.headers.get("x-amz-content-sha256", "")
+    host = handler.headers.get("Host", "")
+    if not auth.startswith("AWS4-HMAC-SHA256 ") or not amz_date:
+        return False
+    actual_hash = hashlib.sha256(body).hexdigest()
+    if payload_hash != actual_hash:
+        return False
+    parts = dict(kv.strip().split("=", 1) for kv in auth[len("AWS4-HMAC-SHA256 "):].split(","))
+    cred = parts.get("Credential", "").split("/")
+    if len(cred) != 5 or cred[0] != ACCESS_KEY or cred[3] != "s3" or cred[4] != "aws4_request":
+        return False
+    date_stamp, region = cred[1], cred[2]
+    signed_headers = parts.get("SignedHeaders", "")
+    hdr_map = {k.lower(): v.strip() for k, v in handler.headers.items()}
+    hdr_map["host"] = host
+    canon_hdrs = "".join(f"{h}:{hdr_map.get(h, "")}\n" for h in signed_headers.split(";"))
+    canon_req = f"{method}\n{handler.path}\n\n{canon_hdrs}\n{signed_headers}\n{payload_hash}"
+    scope = f"{date_stamp}/{region}/s3/aws4_request"
+    sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(canon_req.encode()).hexdigest()}"
+    def sign(k, m): return hmac.new(k, m.encode(), hashlib.sha256).digest()
+    k_signing = sign(sign(sign(sign(f"AWS4{SECRET_KEY}".encode(), date_stamp), region), "s3"), "aws4_request")
+    expected_sig = hmac.new(k_signing, sts.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(parts.get("Signature", ""), expected_sig)
 
 class Srv(http.server.ThreadingHTTPServer):
     request_queue_size = 128
@@ -31,6 +64,12 @@ class H(http.server.SimpleHTTPRequestHandler):
     def do_PUT(self):
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
+        if not verify_sigv4(self, "PUT", body):
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
         p = self.translate_path(self.path)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "wb") as f:
@@ -41,6 +80,12 @@ class H(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
     def do_GET(self):
         time.sleep(0.030) # 30ms simulated WAN RTT
+        if not verify_sigv4(self, "GET", b""):
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
         p = self.translate_path(self.path)
         rng = self.headers.get("Range")
         if not rng:
@@ -164,4 +209,31 @@ else
 fi
 
 echo ""
-echo "ALL MULTI-FILE + HTTP PUT + MERKLE KILL-GATES PASSED."
+echo ""
+echo "=== GATE 5: Private s3:// Bucket End-to-End (Cryptographic SigV4 PUT + GET Range) ==="
+# Confirm unsigned HTTP GET to the private bucket is strictly rejected with 403
+AWS_ACCESS_KEY_ID=TESTACCESSKEY AWS_SECRET_ACCESS_KEY=TESTSECRETKEY AWS_REGION=auto AWS_ENDPOINT_URL="$BASE_URL" \
+  "$BIN" wrap --state "$REPO" --out "s3://private-bucket/runs" --name priv -- false || true
+
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/private-bucket/runs/priv.fw.json")
+echo "  Unsigned GET status: $HTTP_CODE (expected 403)"
+test "$HTTP_CODE" = "403"
+
+# Open private s3:// manifest, mutate DB, push child fork to private s3://, and verify from child s3://
+AWS_ACCESS_KEY_ID=TESTACCESSKEY AWS_SECRET_ACCESS_KEY=TESTSECRETKEY AWS_REGION=auto AWS_ENDPOINT_URL="$BASE_URL" \
+  "$BIN" open "s3://private-bucket/runs/priv.fw.json" --mount "$MOUNT" --exec "
+set -e
+sqlite3 state.db \"UPDATE events SET payload = 'PRIVATE-S3-SIGV4-OK' WHERE id = 499999;\"
+$BIN push --out 's3://private-bucket/runs' --name priv-fork
+"
+
+AWS_ACCESS_KEY_ID=TESTACCESSKEY AWS_SECRET_ACCESS_KEY=TESTSECRETKEY AWS_REGION=auto AWS_ENDPOINT_URL="$BASE_URL" \
+  "$BIN" open "s3://private-bucket/runs/priv-fork.fw.json" --mount "$MOUNT" --exec "
+set -e
+VAL=\$(sqlite3 state.db 'SELECT payload FROM events WHERE id = 499999;')
+echo \"  Private S3 fork value: \$VAL\"
+test \"\$VAL\" = 'PRIVATE-S3-SIGV4-OK'
+"
+
+echo ""
+echo "ALL MULTI-FILE + HTTP PUT + PRIVATE S3 SIGV4 + MERKLE KILL-GATES PASSED."

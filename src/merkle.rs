@@ -1,6 +1,6 @@
 use crate::format::PAGE_SIZE;
+use crate::storage::ObjectReader;
 use anyhow::{anyhow, bail, Context, Result};
-use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
@@ -65,21 +65,14 @@ impl MerkleCache {
 
     /// Fetches up to the top 10 levels (nodes 1..2048, max 64 KB) in 1 RTT
     /// and verifies every internal node bottom-up against `merkle_root`.
-    pub async fn warm_top_levels(&self, client: &Client, merkle_url: &str) -> Result<usize> {
+    pub async fn warm_top_levels(&self, reader: &ObjectReader, merkle_url: &str) -> Result<usize> {
         let top_cap = (2 * self.leaf_cap).min(2048);
         if top_cap <= 2 {
             return Ok(1);
         }
         let start = 32u64;
         let end = (top_cap * 32 - 1) as u64;
-        let bytes = client
-            .get(merkle_url)
-            .header("Range", format!("bytes={}-{}", start, end))
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        let bytes = reader.get_range(merkle_url, start, end).await?;
 
         let expected_len = (top_cap - 1) * 32;
         if bytes.len() != expected_len {
@@ -208,27 +201,20 @@ impl MerkleCache {
 }
 
 async fn fetch_siblings(
-    client: &Client,
+    reader: &ObjectReader,
     merkle_url: &str,
     missing: &[usize],
 ) -> Result<HashMap<usize, [u8; 32]>> {
     let mut set = JoinSet::new();
     for &sib_idx in missing {
-        let client = client.clone();
+        let reader = reader.clone();
         let url = merkle_url.to_string();
         set.spawn(async move {
             let start = (sib_idx * 32) as u64;
             let end = start + 31;
-            let bytes = client
-                .get(&url)
-                .header("Range", format!("bytes={}-{}", start, end))
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await?;
+            let bytes = reader.get_range(&url, start, end).await?;
             let hash: [u8; 32] = bytes
-                .as_ref()
+                .as_slice()
                 .try_into()
                 .map_err(|_| anyhow!("invalid merkle node length for {}", sib_idx))?;
             Ok::<(usize, [u8; 32]), anyhow::Error>((sib_idx, hash))
@@ -246,7 +232,7 @@ async fn fetch_siblings(
 /// Fetches a contiguous span of pages in 1 HTTP Range request concurrently with only
 /// the boundary Merkle siblings needed to verify the entire subtree in 1 RTT.
 pub async fn fetch_and_verify_span(
-    client: &Client,
+    reader: &ObjectReader,
     blob_url: &str,
     merkle_url: &str,
     blob_size: u64,
@@ -264,14 +250,7 @@ pub async fn fetch_and_verify_span(
     let expected_len = (end_byte - start_byte + 1) as usize;
 
     let span_fut = async {
-        let bytes = client
-            .get(blob_url)
-            .header("Range", format!("bytes={}-{}", start_byte, end_byte))
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        let bytes = reader.get_range(blob_url, start_byte, end_byte).await?;
         if bytes.len() != expected_len {
             bail!(
                 "short read on blob range {}-{}: got {} bytes, expected {}",
@@ -281,14 +260,14 @@ pub async fn fetch_and_verify_span(
                 expected_len
             );
         }
-        Ok::<Vec<u8>, anyhow::Error>(bytes.to_vec())
+        Ok::<Vec<u8>, anyhow::Error>(bytes)
     };
 
     let sib_fut = async {
         if missing_siblings.is_empty() {
             Ok(HashMap::new())
         } else {
-            fetch_siblings(client, merkle_url, &missing_siblings).await
+            fetch_siblings(reader, merkle_url, &missing_siblings).await
         }
     };
 

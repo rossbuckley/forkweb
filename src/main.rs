@@ -20,7 +20,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use storage::StorageTarget;
+use storage::{ObjectReader, StorageTarget};
 use vfs::ForkWebVfs;
 
 #[derive(Parser)]
@@ -92,7 +92,7 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn resolve_chain(client: &Client, url: &str) -> Result<ResolvedChain> {
+async fn resolve_chain(reader: &ObjectReader, url: &str) -> Result<ResolvedChain> {
     let mut chain: Vec<Manifest> = Vec::new();
     let mut visited = HashSet::new();
     let mut cur_url = url.to_string();
@@ -104,14 +104,10 @@ async fn resolve_chain(client: &Client, url: &str) -> Result<ResolvedChain> {
         if chain.len() >= 64 {
             bail!("Fork chain depth exceeded limit (64)");
         }
-        let m: Manifest = client
-            .get(&cur_url)
-            .send()
+        let m: Manifest = reader
+            .get_json(&cur_url)
             .await
-            .with_context(|| format!("failed to fetch manifest {}", cur_url))?
-            .error_for_status()?
-            .json()
-            .await?;
+            .with_context(|| format!("failed to fetch manifest {}", cur_url))?;
         let next = m.parent_url.clone();
         chain.push(m);
         match next {
@@ -295,13 +291,14 @@ async fn cmd_wrap(
 
 async fn cmd_open(url: &str, mount: &Path, exec: Option<&str>) -> Result<()> {
     let client = Client::builder().build()?;
-    let chain = resolve_chain(&client, url).await?;
+    let reader = ObjectReader::new(client);
+    let chain = resolve_chain(&reader, url).await?;
     let merkle_cache = Arc::new(MerkleCache::new(
         chain.base.leaf_cap,
         &chain.base.merkle_root,
     )?);
     merkle_cache
-        .warm_top_levels(&client, &chain.base.merkle_url)
+        .warm_top_levels(&reader, &chain.base.merkle_url)
         .await?;
 
     let session_dir = PathBuf::from(format!("/tmp/fw-session-{}", std::process::id()));
@@ -327,7 +324,7 @@ async fn cmd_open(url: &str, mount: &Path, exec: Option<&str>) -> Result<()> {
     let inherited_pages: usize = chain.files.values().map(|f| f.deltas.len()).sum();
     let root_short = chain.base.merkle_root[..12].to_string();
 
-    let vfs = ForkWebVfs::new(chain, merkle_cache, client, session_dir.clone(), pages_dir);
+    let vfs = ForkWebVfs::new(chain, merkle_cache, reader, session_dir.clone(), pages_dir);
     let listener = NFSTcpListener::bind("127.0.0.1:0", vfs).await?;
     let port = listener.get_listen_port();
     let server_handle = tokio::spawn(async move {

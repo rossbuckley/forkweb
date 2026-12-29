@@ -2,12 +2,12 @@ use crate::format::{
     ModifiedFileState, ResolvedChain, ResolvedDelta, SessionDirtyState, PAGE_SIZE,
 };
 use crate::merkle::{fetch_and_verify_span, MerkleCache};
+use crate::storage::ObjectReader;
 use async_trait::async_trait;
 use nfsserve::nfs::{
     fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_size3, specdata3,
 };
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
-use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -99,7 +99,7 @@ pub struct ForkWebVfs {
     base_merkle_url: String,
     base_blob_size: u64,
     merkle_cache: Arc<MerkleCache>,
-    client: Client,
+    reader: ObjectReader,
     session_dir: PathBuf,
     pages_dir: PathBuf,
     inner: Mutex<Inner>,
@@ -122,7 +122,7 @@ impl ForkWebVfs {
     pub fn new(
         chain: ResolvedChain,
         merkle_cache: Arc<MerkleCache>,
-        client: Client,
+        reader: ObjectReader,
         session_dir: PathBuf,
         pages_dir: PathBuf,
     ) -> Self {
@@ -191,7 +191,7 @@ impl ForkWebVfs {
             base_merkle_url: chain.base.merkle_url,
             base_blob_size: chain.base.blob_size,
             merkle_cache,
-            client,
+            reader,
             session_dir,
             pages_dir,
             inner: Mutex::new(inner),
@@ -273,42 +273,38 @@ impl ForkWebVfs {
         let mut set = JoinSet::new();
 
         for (p, delta) in delta_pages {
-            let client = self.client.clone();
+            let reader = self.reader.clone();
             set.spawn(async move {
                 if delta.length == 0 {
                     return Ok::<Vec<(u64, Vec<u8>)>, nfsstat3>(vec![(p, Vec::new())]);
                 }
                 let end = delta.offset + delta.length - 1;
-                let bytes = client
-                    .get(&delta.blob_url)
-                    .header("Range", format!("bytes={}-{}", delta.offset, end))
-                    .send()
+                let bytes = reader
+                    .get_range(&delta.blob_url, delta.offset, end)
                     .await
-                    .map_err(|_| nfsstat3::NFS3ERR_IO)?
-                    .error_for_status()
-                    .map_err(|_| nfsstat3::NFS3ERR_IO)?
-                    .bytes()
-                    .await
-                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                    .map_err(|e| {
+                        eprintln!("[ForkWeb] {}", e);
+                        nfsstat3::NFS3ERR_IO
+                    })?;
                 let actual = hex::encode(Sha256::digest(&bytes));
                 if actual != delta.sha256 {
                     eprintln!("[ForkWeb] DELTA TAMPER DETECTED on page {}", p);
                     return Err(nfsstat3::NFS3ERR_IO);
                 }
-                Ok(vec![(p, bytes.to_vec())])
+                Ok(vec![(p, bytes)])
             });
         }
 
         if let Some(base_start) = base_page_start {
             for (run_start, run_end) in base_runs {
-                let client = self.client.clone();
+                let reader = self.reader.clone();
                 let blob_url = self.base_blob_url.clone();
                 let merkle_url = self.base_merkle_url.clone();
                 let blob_size = self.base_blob_size;
                 let merkle_cache = self.merkle_cache.clone();
                 set.spawn(async move {
                     let global_pages = fetch_and_verify_span(
-                        &client,
+                        &reader,
                         &blob_url,
                         &merkle_url,
                         blob_size,

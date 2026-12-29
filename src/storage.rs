@@ -1,13 +1,150 @@
 use anyhow::{anyhow, bail, Context, Result};
 use hmac::{Hmac, Mac};
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Clone)]
+pub struct S3Auth {
+    pub region: String,
+    pub endpoint: Option<String>,
+    pub access_key: String,
+    pub secret_key: String,
+    pub session_token: Option<String>,
+}
+
+impl S3Auth {
+    pub fn from_env() -> Result<Self> {
+        let access_key = std::env::var("AWS_ACCESS_KEY_ID")
+            .context("AWS_ACCESS_KEY_ID required for s3:// access")?;
+        let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
+            .context("AWS_SECRET_ACCESS_KEY required for s3:// access")?;
+        let session_token = std::env::var("AWS_SESSION_TOKEN").ok();
+        let endpoint = std::env::var("AWS_ENDPOINT_URL").ok();
+        let region = std::env::var("AWS_REGION")
+            .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+            .unwrap_or_else(|_| {
+                if endpoint.is_some() {
+                    "auto".to_string()
+                } else {
+                    "us-east-1".to_string()
+                }
+            });
+
+        Ok(Self {
+            region,
+            endpoint,
+            access_key,
+            secret_key,
+            session_token,
+        })
+    }
+
+    pub fn from_env_opt() -> Option<Self> {
+        Self::from_env().ok()
+    }
+}
+
+pub fn parse_s3_uri(uri: &str) -> Result<(&str, &str)> {
+    let rest = uri
+        .strip_prefix("s3://")
+        .ok_or_else(|| anyhow!("not an s3:// URI: {}", uri))?;
+    let (bucket, key) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow!("invalid s3:// object URI (missing key): {}", uri))?;
+    let key = key.trim_start_matches('/');
+    if bucket.is_empty() || key.is_empty() {
+        bail!("invalid s3:// object URI: {}", uri);
+    }
+    Ok((bucket, key))
+}
+
+#[derive(Clone)]
+pub struct ObjectReader {
+    client: Client,
+    s3_auth: Option<Arc<S3Auth>>,
+}
+
+impl ObjectReader {
+    pub fn new(client: Client) -> Self {
+        Self {
+            client,
+            s3_auth: S3Auth::from_env_opt().map(Arc::new),
+        }
+    }
+
+    fn prepare_get(&self, url: &str, range: Option<(u64, u64)>) -> Result<RequestBuilder> {
+        let mut req = if url.starts_with("s3://") {
+            let (bucket, key) = parse_s3_uri(url)?;
+            let auth = self.s3_auth.as_ref().context(
+                "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set to read s3:// URLs",
+            )?;
+            let http_url = s3_object_url(auth.endpoint.as_deref(), bucket, &auth.region, key);
+            let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let sig = sign_s3_request(
+                "GET",
+                &http_url,
+                b"",
+                &auth.region,
+                &auth.access_key,
+                &auth.secret_key,
+                auth.session_token.as_deref(),
+                now_secs,
+            )?;
+
+            let mut rb = self
+                .client
+                .get(&http_url)
+                .header("x-amz-date", sig.amz_date)
+                .header("x-amz-content-sha256", sig.payload_hash)
+                .header("Authorization", sig.authorization);
+            if let Some(tok) = &auth.session_token {
+                rb = rb.header("x-amz-security-token", tok);
+            }
+            rb
+        } else {
+            self.client.get(url)
+        };
+
+        if let Some((start, end)) = range {
+            req = req.header("Range", format!("bytes={}-{}", start, end));
+        }
+        Ok(req)
+    }
+
+    pub async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
+        let req = self.prepare_get(url, None)?;
+        let val = req
+            .send()
+            .await
+            .with_context(|| format!("GET failed for {}", url))?
+            .error_for_status()
+            .with_context(|| format!("GET rejected for {}", url))?
+            .json()
+            .await?;
+        Ok(val)
+    }
+
+    pub async fn get_range(&self, url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+        let req = self.prepare_get(url, Some((start, end)))?;
+        let bytes = req
+            .send()
+            .await
+            .with_context(|| format!("Range GET {}-{} failed for {}", start, end, url))?
+            .error_for_status()
+            .with_context(|| format!("Range GET {}-{} rejected for {}", start, end, url))?
+            .bytes()
+            .await?;
+        Ok(bytes.to_vec())
+    }
+}
 
 pub enum StorageTarget {
     Local {
@@ -21,11 +158,7 @@ pub enum StorageTarget {
     S3 {
         bucket: String,
         prefix: String,
-        region: String,
-        endpoint: Option<String>,
-        access_key: String,
-        secret_key: String,
-        session_token: Option<String>,
+        auth: S3Auth,
         public_base: Option<String>,
     },
 }
@@ -41,21 +174,7 @@ impl StorageTarget {
             if bucket.is_empty() {
                 bail!("invalid s3:// destination (missing bucket): {}", dest);
             }
-            let access_key = std::env::var("AWS_ACCESS_KEY_ID")
-                .context("AWS_ACCESS_KEY_ID required for s3:// upload")?;
-            let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
-                .context("AWS_SECRET_ACCESS_KEY required for s3:// upload")?;
-            let session_token = std::env::var("AWS_SESSION_TOKEN").ok();
-            let endpoint = std::env::var("AWS_ENDPOINT_URL").ok();
-            let region = std::env::var("AWS_REGION")
-                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-                .unwrap_or_else(|_| {
-                    if endpoint.is_some() {
-                        "auto".to_string()
-                    } else {
-                        "us-east-1".to_string()
-                    }
-                });
+            let auth = S3Auth::from_env()?;
             let public_base = explicit_base_url
                 .map(|s| s.trim_end_matches('/').to_string())
                 .or_else(|| {
@@ -67,11 +186,7 @@ impl StorageTarget {
             return Ok(Self::S3 {
                 bucket,
                 prefix,
-                region,
-                endpoint,
-                access_key,
-                secret_key,
-                session_token,
+                auth,
                 public_base,
             });
         }
@@ -104,8 +219,6 @@ impl StorageTarget {
             Self::S3 {
                 bucket,
                 prefix,
-                region,
-                endpoint,
                 public_base,
                 ..
             } => {
@@ -113,7 +226,7 @@ impl StorageTarget {
                     return format!("{}/{}", pb, filename);
                 }
                 let key = s3_key(prefix, filename);
-                s3_object_url(endpoint.as_deref(), bucket, region, &key)
+                format!("s3://{}/{}", bucket, key)
             }
         }
     }
@@ -147,24 +260,20 @@ impl StorageTarget {
             Self::S3 {
                 bucket,
                 prefix,
-                region,
-                endpoint,
-                access_key,
-                secret_key,
-                session_token,
+                auth,
                 ..
             } => {
                 let key = s3_key(prefix, filename);
-                let url_str = s3_object_url(endpoint.as_deref(), bucket, region, &key);
+                let url_str = s3_object_url(auth.endpoint.as_deref(), bucket, &auth.region, &key);
                 let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 let sig = sign_s3_request(
                     "PUT",
                     &url_str,
                     &data,
-                    region,
-                    access_key,
-                    secret_key,
-                    session_token.as_deref(),
+                    &auth.region,
+                    &auth.access_key,
+                    &auth.secret_key,
+                    auth.session_token.as_deref(),
                     now_secs,
                 )?;
 
@@ -174,7 +283,7 @@ impl StorageTarget {
                     .header("x-amz-date", sig.amz_date)
                     .header("x-amz-content-sha256", sig.payload_hash)
                     .header("Authorization", sig.authorization);
-                if let Some(tok) = session_token {
+                if let Some(tok) = &auth.session_token {
                     req = req.header("x-amz-security-token", tok);
                 }
                 req.body(data)
@@ -356,11 +465,26 @@ mod tests {
     }
 
     #[test]
-    fn sigv4_produces_deterministic_rfc_headers() {
+    fn parses_s3_uris_strictly() {
+        assert_eq!(
+            parse_s3_uri("s3://my-bucket/runs/pr-1/base.fw.json").unwrap(),
+            ("my-bucket", "runs/pr-1/base.fw.json")
+        );
+        assert_eq!(
+            parse_s3_uri("s3://my-bucket/base.fw.json").unwrap(),
+            ("my-bucket", "base.fw.json")
+        );
+        assert!(parse_s3_uri("s3://my-bucket").is_err());
+        assert!(parse_s3_uri("s3://my-bucket/").is_err());
+        assert!(parse_s3_uri("https://example.com/a").is_err());
+    }
+
+    #[test]
+    fn sigv4_get_signs_empty_payload_deterministically() {
         let sig = sign_s3_request(
-            "PUT",
-            "https://examplebucket.s3.us-east-1.amazonaws.com/test/base.fw.json",
-            b"{\"version\":2}",
+            "GET",
+            "https://examplebucket.s3.us-east-1.amazonaws.com/test.txt",
+            b"",
             "us-east-1",
             "AKIAIOSFODNN7EXAMPLE",
             "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
@@ -369,10 +493,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sig.amz_date, "20130524T000000Z");
-        assert!(sig
-            .authorization
-            .starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="));
-        let sig_hex = sig.authorization.rsplit('=').next().unwrap();
-        assert_eq!(sig_hex.len(), 64);
+        assert_eq!(
+            sig.payload_hash,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert!(sig.authorization.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
+        ));
+        assert_eq!(sig.authorization.rsplit('=').next().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn s3_target_emits_private_s3_url_unless_public_base_given() {
+        let auth = S3Auth {
+            region: "auto".into(),
+            endpoint: Some("https://acct.r2.cloudflarestorage.com".into()),
+            access_key: "k".into(),
+            secret_key: "s".into(),
+            session_token: None,
+        };
+        let priv_target = StorageTarget::S3 {
+            bucket: "forkweb-priv".into(),
+            prefix: "runs".into(),
+            auth: auth.clone(),
+            public_base: None,
+        };
+        assert_eq!(
+            priv_target.public_url("base.fw.json"),
+            "s3://forkweb-priv/runs/base.fw.json"
+        );
+
+        let pub_target = StorageTarget::S3 {
+            bucket: "forkweb-pub".into(),
+            prefix: "runs".into(),
+            auth,
+            public_base: Some("https://pub.example.com/runs".into()),
+        };
+        assert_eq!(
+            pub_target.public_url("base.fw.json"),
+            "https://pub.example.com/runs/base.fw.json"
+        );
     }
 }
