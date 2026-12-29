@@ -1,0 +1,60 @@
+name: ForkWeb CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  # Example job showing how any repo captures failing state to R2/S3 and comments a forkweb URL on the PR.
+  capture-on-fail-example:
+    if: false
+    runs-on: macos-latest
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+      FORKWEB_PUBLIC_BASE_URL: ${{ secrets.FORKWEB_PUBLIC_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests under forkweb wrap
+        id: run_tests
+        continue-on-error: true
+        run: |
+          RUN_PREFIX="pr-${{ github.event.pull_request.number || github.run_id }}-${{ github.run_attempt }}"
+          echo "manifest_url=${FORKWEB_PUBLIC_BASE_URL}/${RUN_PREFIX}.fw.json" >> "$GITHUB_OUTPUT"
+          forkweb wrap \
+            --state ./test-state \
+            --out "s3://forkweb-states/runs" \
+            --name "$RUN_PREFIX" \
+            -- pytest -q
+      - name: Post ForkWeb URL on PR failure
+        if: steps.run_tests.outcome == 'failure' && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const url = '${{ steps.run_tests.outputs.manifest_url }}';
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `### ForkWeb Captured Failing State\nMount and debug the exact Merkle-verified state locally in <1s:\n\`\`\`bash\nforkweb open ${url}\n\`\`\``
+            });
+      - name: Fail job if tests failed
+        if: steps.run_tests.outcome == 'failure'
+        run: exit 1
