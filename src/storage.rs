@@ -16,11 +16,24 @@ const DEFAULT_MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
 const MIN_TEST_PART_SIZE: usize = 64 * 1024;
 
 fn multipart_part_size() -> usize {
-    std::env::var("FORKWEB_PART_SIZE_BYTES")
-        .ok()
+    env_non_empty("FORKWEB_PART_SIZE_BYTES")
         .and_then(|v| v.parse::<usize>().ok())
         .map(|v| v.max(MIN_TEST_PART_SIZE))
         .unwrap_or(DEFAULT_MULTIPART_PART_SIZE)
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    non_empty(std::env::var(name).ok())
 }
 
 #[derive(Debug, Clone)]
@@ -34,15 +47,20 @@ pub struct S3Auth {
 
 impl S3Auth {
     pub fn from_env() -> Result<Self> {
-        let access_key = std::env::var("AWS_ACCESS_KEY_ID")
-            .context("AWS_ACCESS_KEY_ID required for s3:// access")?;
-        let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
+        Self::from_lookup(env_non_empty)
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let get = |name: &str| non_empty(get(name));
+        let access_key =
+            get("AWS_ACCESS_KEY_ID").context("AWS_ACCESS_KEY_ID required for s3:// access")?;
+        let secret_key = get("AWS_SECRET_ACCESS_KEY")
             .context("AWS_SECRET_ACCESS_KEY required for s3:// access")?;
-        let session_token = std::env::var("AWS_SESSION_TOKEN").ok();
-        let endpoint = std::env::var("AWS_ENDPOINT_URL").ok();
-        let region = std::env::var("AWS_REGION")
-            .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-            .unwrap_or_else(|_| {
+        let session_token = get("AWS_SESSION_TOKEN");
+        let endpoint = get("AWS_ENDPOINT_URL");
+        let region = get("AWS_REGION")
+            .or_else(|| get("AWS_DEFAULT_REGION"))
+            .unwrap_or_else(|| {
                 if endpoint.is_some() {
                     "auto".to_string()
                 } else {
@@ -166,13 +184,8 @@ impl StorageTarget {
                 bail!("invalid s3:// destination (missing bucket): {}", dest);
             }
             let auth = S3Auth::from_env()?;
-            let public_base = explicit_base_url
-                .map(|s| s.trim_end_matches('/').to_string())
-                .or_else(|| {
-                    std::env::var("FORKWEB_PUBLIC_BASE_URL")
-                        .ok()
-                        .map(|s| s.trim_end_matches('/').to_string())
-                });
+            let public_base =
+                resolve_public_base(explicit_base_url, env_non_empty("FORKWEB_PUBLIC_BASE_URL"));
 
             return Ok(Self::S3 {
                 bucket,
@@ -474,6 +487,12 @@ async fn s3_multipart_upload(
     Ok(())
 }
 
+fn resolve_public_base(explicit: Option<&str>, from_env: Option<String>) -> Option<String> {
+    explicit
+        .map(|s| s.trim_end_matches('/').to_string())
+        .or_else(|| from_env.map(|s| s.trim_end_matches('/').to_string()))
+}
+
 fn s3_key(prefix: &str, filename: &str) -> String {
     if prefix.is_empty() {
         filename.to_string()
@@ -711,6 +730,109 @@ mod tests {
             complete,
             "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"aaa\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"bbb\"</ETag></Part></CompleteMultipartUpload>"
         );
+    }
+
+    fn lookup<'a>(values: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            values
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    const KEYS: &[(&str, &str)] = &[("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "s")];
+
+    #[test]
+    fn blank_aws_session_token_behaves_like_unset() {
+        let unset = S3Auth::from_lookup(lookup(KEYS)).unwrap();
+        let blank = S3Auth::from_lookup(lookup(&[
+            ("AWS_ACCESS_KEY_ID", "k"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_SESSION_TOKEN", " \t "),
+        ]))
+        .unwrap();
+        assert_eq!(unset.session_token, None);
+        assert_eq!(blank.session_token, None);
+        assert_eq!(blank.region, unset.region);
+        assert_eq!(blank.endpoint, unset.endpoint);
+    }
+
+    #[test]
+    fn blank_aws_endpoint_url_behaves_like_unset() {
+        let unset = S3Auth::from_lookup(lookup(KEYS)).unwrap();
+        let empty = S3Auth::from_lookup(lookup(&[
+            ("AWS_ACCESS_KEY_ID", "k"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_ENDPOINT_URL", ""),
+        ]))
+        .unwrap();
+        assert_eq!(empty.endpoint, None);
+        assert_eq!(empty.endpoint, unset.endpoint);
+        assert_eq!(empty.region, "us-east-1");
+        assert_eq!(empty.region, unset.region);
+    }
+
+    #[test]
+    fn blank_aws_region_behaves_like_unset() {
+        let with_endpoint = [
+            ("AWS_ACCESS_KEY_ID", "k"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_ENDPOINT_URL", "https://acct.r2.cloudflarestorage.com"),
+        ];
+        let unset = S3Auth::from_lookup(lookup(&with_endpoint)).unwrap();
+        let blank = S3Auth::from_lookup(lookup(&[
+            ("AWS_ACCESS_KEY_ID", "k"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_ENDPOINT_URL", "https://acct.r2.cloudflarestorage.com"),
+            ("AWS_REGION", "   "),
+        ]))
+        .unwrap();
+        assert_eq!(blank.region, "auto");
+        assert_eq!(blank.region, unset.region);
+        assert_eq!(blank.endpoint, unset.endpoint);
+
+        let explicit = S3Auth::from_lookup(lookup(&[
+            ("AWS_ACCESS_KEY_ID", "k"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_REGION", "eu-west-2"),
+        ]))
+        .unwrap();
+        assert_eq!(explicit.region, "eu-west-2");
+    }
+
+    #[test]
+    fn blank_forkweb_public_base_url_behaves_like_unset() {
+        let unset = resolve_public_base(None, None);
+        let blank = resolve_public_base(None, non_empty(Some("  \n".to_string())));
+        let empty = resolve_public_base(None, non_empty(Some(String::new())));
+        assert_eq!(blank, None);
+        assert_eq!(empty, None);
+        assert_eq!(blank, unset);
+        assert_eq!(empty, unset);
+
+        let trailing_slash = resolve_public_base(
+            None,
+            non_empty(Some(" https://pub.example.com/runs/ ".to_string())),
+        );
+        assert_eq!(
+            trailing_slash,
+            Some("https://pub.example.com/runs".to_string())
+        );
+    }
+
+    #[test]
+    fn blank_required_aws_keys_are_rejected_like_unset() {
+        assert!(S3Auth::from_lookup(lookup(&[
+            ("AWS_ACCESS_KEY_ID", ""),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+        ]))
+        .is_err());
+        assert!(S3Auth::from_lookup(lookup(&[
+            ("AWS_ACCESS_KEY_ID", "k"),
+            ("AWS_SECRET_ACCESS_KEY", "  "),
+        ]))
+        .is_err());
     }
 
     #[test]

@@ -64,16 +64,24 @@ Only dirty 4 KB pages, new files, and deletion tombstones are uploaded into a co
 
 Drop [`examples/github-actions-pr-failure.yml`](examples/github-actions-pr-failure.yml) into any repository to automatically capture failing test state to S3 or Cloudflare R2 and post a sticky `forkweb open` command on the PR.
 
-Configure these repository secrets in **Settings → Secrets and variables → Actions**:
+Configure these in **Settings → Secrets and variables → Actions**.
+
+**Repository secrets** (under *Secrets*):
 
 | Secret | Example |
 |---|---|
-| `FORKWEB_S3_BUCKET` | `my-ci-forkweb-bucket` |
 | `FORKWEB_S3_ACCESS_KEY_ID` | R2 or IAM access key ID |
 | `FORKWEB_S3_SECRET_ACCESS_KEY` | R2 or IAM secret access key |
 | `FORKWEB_S3_ENDPOINT_URL` | `https://<account-id>.r2.cloudflarestorage.com` (omit for AWS S3) |
 
-Optional repository variable: `FORKWEB_S3_REGION` (defaults to `auto`).
+**Repository variables** (under *Variables*):
+
+| Variable | Example |
+|---|---|
+| `FORKWEB_S3_BUCKET` | `my-ci-forkweb-bucket` |
+| `FORKWEB_S3_REGION` | Optional; defaults to `auto` |
+
+`FORKWEB_S3_BUCKET` must be a **variable**, not a secret: GitHub Actions redacts secret values from `$GITHUB_OUTPUT` and job summaries, which would silently drop the `forkweb open s3://...` mount command from PR comments and job summaries.
 
 ## Storage & Environment Variables
 
@@ -90,6 +98,8 @@ Optional repository variable: `FORKWEB_S3_REGION` (defaults to `auto`).
 | `AWS_REGION` | Bucket region (defaults to `auto` when `AWS_ENDPOINT_URL` is set, else `us-east-1`) |
 | `FORKWEB_PUBLIC_BASE_URL` | Optional public HTTPS base URL for generated manifests |
 | `FORKWEB_PART_SIZE_BYTES` | Optional S3 multipart part size override (default `8388608` = 8 MiB) |
+
+Empty or whitespace-only values are treated as unset, so optional variables can be passed through from CI (e.g. GitHub Actions omits unset secrets as `""`).
 
 ## `.fw` v2 Wire Format
 

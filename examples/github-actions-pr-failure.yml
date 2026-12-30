@@ -43,7 +43,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.FORKWEB_S3_SECRET_ACCESS_KEY }}
           AWS_ENDPOINT_URL: ${{ secrets.FORKWEB_S3_ENDPOINT_URL }}
           AWS_REGION: ${{ vars.FORKWEB_S3_REGION || 'auto' }}
-          FORKWEB_S3_BUCKET: ${{ secrets.FORKWEB_S3_BUCKET }}
+          FORKWEB_S3_BUCKET: ${{ vars.FORKWEB_S3_BUCKET }}
         run: |
           set +e
           set -uo pipefail
