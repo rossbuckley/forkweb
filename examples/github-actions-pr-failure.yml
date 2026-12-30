@@ -29,7 +29,11 @@ jobs:
           curl -fsSLO "${BASE}/${ASSET}"
           curl -fsSLO "${BASE}/SHA256SUMS.txt"
           grep "  ${ASSET}$" SHA256SUMS.txt | sha256sum -c -
-          tar -xzf "${ASSET}" -C /usr/local/bin forkweb
+          if [ -w /usr/local/bin ]; then
+            tar -xzf "${ASSET}" -C /usr/local/bin forkweb
+          else
+            sudo tar -xzf "${ASSET}" --no-same-owner -C /usr/local/bin forkweb
+          fi
           rm -f "${ASSET}" SHA256SUMS.txt
 
       - name: Run tests with ForkWeb failure capture
@@ -41,24 +45,26 @@ jobs:
           AWS_REGION: ${{ vars.FORKWEB_S3_REGION || 'auto' }}
           FORKWEB_S3_BUCKET: ${{ secrets.FORKWEB_S3_BUCKET }}
         run: |
+          set +e
           set -uo pipefail
-          if [ -z "${AWS_ACCESS_KEY_ID:-}" ] \vert{}\vert{} [ -z "${FORKWEB_S3_BUCKET:-}" ]; then
+          if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${FORKWEB_S3_BUCKET:-}" ]; then
             echo "ForkWeb S3 secrets unavailable; running tests without state capture."
             exec pytest -q
           fi
+          if [ -z "${AWS_ENDPOINT_URL:-}" ]; then
+            unset AWS_ENDPOINT_URL
+          fi
 
-          set +e
           forkweb wrap \
             --state ./test-state \
             --out "s3://${FORKWEB_S3_BUCKET}/ci/${GITHUB_REPOSITORY}" \
             --name "run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             -- pytest -q 2>&1 | tee /tmp/forkweb.log
           STATUS=$?
-          set -e
 
           if [ "$STATUS" -ne 0 ]; then
-            OPEN_CMD=$(grep -E '^[[:space:]]*forkweb open ' /tmp/forkweb.log | tail -n 1 | sed 's/^[[:space:]]*//')
-            ROOT=$(grep -E '^[ForkWeb] Merkle root:' /tmp/forkweb.log | tail -n 1 | sed 's/^[ForkWeb] Merkle root:[[:space:]]*//')
+            OPEN_CMD=$(grep -E '^[[:space:]]*forkweb open ' /tmp/forkweb.log | tail -n 1 | sed 's/^[[:space:]]*//' || true)
+            ROOT=$(grep -E '^\[ForkWeb\] Merkle root:' /tmp/forkweb.log | tail -n 1 | sed 's/^\[ForkWeb\] Merkle root:[[:space:]]*//' || true)
             if [ -n "$OPEN_CMD" ]; then
               echo "open_cmd=${OPEN_CMD}" >> "$GITHUB_OUTPUT"
               echo "merkle_root=${ROOT}" >> "$GITHUB_OUTPUT"
@@ -106,10 +112,11 @@ jobs:
               'Merkle root: `' + process.env.MERKLE_ROOT + '` (Run #' + context.runNumber + ')',
             ].join('\n');
 
-            const { data: comments } = await github.rest.issues.listComments({
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
+              per_page: 100,
             });
             const existing = comments.find((c) => c.body && c.body.includes(marker));
             if (existing) {
