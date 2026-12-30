@@ -1,0 +1,129 @@
+name: Tests (with ForkWeb state capture)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ForkWeb v0.1.0
+        env:
+          FORKWEB_VERSION: v0.1.0
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)  ASSET="forkweb-linux-x86_64.tar.gz" ;;
+            aarch64) ASSET="forkweb-linux-arm64.tar.gz" ;;
+            *) echo "Unsupported arch: $(uname -m)" >&2; exit 1 ;;
+          esac
+          BASE="https://github.com/rossbuckley/forkweb/releases/download/${FORKWEB_VERSION}"
+          curl -fsSLO "${BASE}/${ASSET}"
+          curl -fsSLO "${BASE}/SHA256SUMS.txt"
+          grep "  ${ASSET}$" SHA256SUMS.txt | sha256sum -c -
+          tar -xzf "${ASSET}" -C /usr/local/bin forkweb
+          rm -f "${ASSET}" SHA256SUMS.txt
+
+      - name: Run tests with ForkWeb failure capture
+        id: test
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.FORKWEB_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FORKWEB_S3_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ secrets.FORKWEB_S3_ENDPOINT_URL }}
+          AWS_REGION: ${{ vars.FORKWEB_S3_REGION || 'auto' }}
+          FORKWEB_S3_BUCKET: ${{ secrets.FORKWEB_S3_BUCKET }}
+        run: |
+          set -uo pipefail
+          if [ -z "${AWS_ACCESS_KEY_ID:-}" ] \vert{}\vert{} [ -z "${FORKWEB_S3_BUCKET:-}" ]; then
+            echo "ForkWeb S3 secrets unavailable; running tests without state capture."
+            exec pytest -q
+          fi
+
+          set +e
+          forkweb wrap \
+            --state ./test-state \
+            --out "s3://${FORKWEB_S3_BUCKET}/ci/${GITHUB_REPOSITORY}" \
+            --name "run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            -- pytest -q 2>&1 | tee /tmp/forkweb.log
+          STATUS=$?
+          set -e
+
+          if [ "$STATUS" -ne 0 ]; then
+            OPEN_CMD=$(grep -E '^[[:space:]]*forkweb open ' /tmp/forkweb.log | tail -n 1 | sed 's/^[[:space:]]*//')
+            ROOT=$(grep -E '^[ForkWeb] Merkle root:' /tmp/forkweb.log | tail -n 1 | sed 's/^[ForkWeb] Merkle root:[[:space:]]*//')
+            if [ -n "$OPEN_CMD" ]; then
+              echo "open_cmd=${OPEN_CMD}" >> "$GITHUB_OUTPUT"
+              echo "merkle_root=${ROOT}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          exit "$STATUS"
+
+      - name: Publish ForkWeb mount command to job summary
+        if: ${{ failure() && steps.test.outputs.open_cmd != '' }}
+        env:
+          OPEN_CMD: ${{ steps.test.outputs.open_cmd }}
+          MERKLE_ROOT: ${{ steps.test.outputs.merkle_root }}
+        run: |
+          {
+            echo "### ForkWeb Failing State Captured"
+            echo ""
+            echo "Mount the exact Merkle-verified state locally (zero-sudo NFSv3):"
+            echo ""
+            echo '```bash'
+            echo "$OPEN_CMD"
+            echo '```'
+            echo ""
+            echo "Merkle root: \`${MERKLE_ROOT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post or update PR comment with mount command
+        if: ${{ failure() && github.event_name == 'pull_request' && steps.test.outputs.open_cmd != '' }}
+        uses: actions/github-script@v7
+        env:
+          OPEN_CMD: ${{ steps.test.outputs.open_cmd }}
+          MERKLE_ROOT: ${{ steps.test.outputs.merkle_root }}
+        with:
+          script: |
+            const marker = '<!-- forkweb-state -->';
+            const fence = '```';
+            const body = [
+              marker,
+              '### ForkWeb captured the failing test state',
+              '',
+              'Mount the exact Merkle-verified snapshot locally:',
+              fence + 'bash',
+              process.env.OPEN_CMD,
+              fence,
+              '',
+              'Merkle root: `' + process.env.MERKLE_ROOT + '` (Run #' + context.runNumber + ')',
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }

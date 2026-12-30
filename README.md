@@ -60,6 +60,21 @@ exit
 ```
 Only dirty 4 KB pages, new files, and deletion tombstones are uploaded into a content-addressed `fork-<hash>.fw.json` pointing back to its `parent_url`. Fork chains can be arbitrarily deep (up to 64 hops).
 
+## GitHub Actions (PR Failure Capture)
+
+Drop [`examples/github-actions-pr-failure.yml`](examples/github-actions-pr-failure.yml) into any repository to automatically capture failing test state to S3 or Cloudflare R2 and post a sticky `forkweb open` command on the PR.
+
+Configure these repository secrets in **Settings → Secrets and variables → Actions**:
+
+| Secret | Example |
+|---|---|
+| `FORKWEB_S3_BUCKET` | `my-ci-forkweb-bucket` |
+| `FORKWEB_S3_ACCESS_KEY_ID` | R2 or IAM access key ID |
+| `FORKWEB_S3_SECRET_ACCESS_KEY` | R2 or IAM secret access key |
+| `FORKWEB_S3_ENDPOINT_URL` | `https://<account-id>.r2.cloudflarestorage.com` (omit for AWS S3) |
+
+Optional repository variable: `FORKWEB_S3_REGION` (defaults to `auto`).
+
 ## Storage & Environment Variables
 
 `--out` accepts:
